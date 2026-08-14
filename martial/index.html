@@ -1,0 +1,483 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<title>MARTIAL LAW — 여의도 v0.3 (입체 선화)</title>
+<style>
+  *{box-sizing:border-box; margin:0;}
+  body{ background:#e8cfa8; font-family:-apple-system,"Apple SD Gothic Neo","Malgun Gothic",sans-serif; display:flex; justify-content:center; padding:10px; }
+  canvas{ background:#f4ddc0; border-radius:10px; cursor:pointer; display:block; box-shadow:0 4px 18px rgba(80,50,20,.25); }
+  #overlay{ position:fixed; inset:0; background:rgba(60,42,20,.55); display:flex; align-items:center; justify-content:center; z-index:9; }
+  #overlay .card{ background:#f8e8cf; color:#45351f; border:2px solid #45351f; border-radius:14px; padding:28px 34px; max-width:470px; text-align:center; }
+  #overlay h1{ font-size:22px; margin-bottom:10px; }
+  #overlay p{ font-size:13.5px; line-height:1.75; margin-bottom:6px; text-align:left; }
+  #overlay button{ margin-top:14px; background:#45351f; color:#f8e8cf; border:0; border-radius:10px; padding:12px 26px; font-size:15px; font-weight:800; cursor:pointer; }
+  .hidden{ display:none !important; }
+</style>
+</head>
+<body>
+<canvas id="cv" width="1240" height="800"></canvas>
+
+<div id="overlay">
+  <div class="card" id="card">
+    <h1>여의도, 그 밤 <span style="font-size:12px">입체 선화 v0.3</span></h1>
+    <p>계엄의 밤, 의사당대로. 차와 사람들 속에 <b>의원들이 숨어 있다.</b></p>
+    <p>
+      ① 아래 바에 <b>찾을 의원의 차림새</b>가 뜬다<br>
+      ② 사람 위에 마우스를 올리면 <b>확대 카드</b>가 뜬다<br>
+      ③ 맞는 사람을 <b>클릭</b> — 5명을 찾아라 (공원 산책 중일 수도!)<br>
+      ④ 정문은 전경이 막고 있다 (다음 버전: 들여보내기)
+    </p>
+    <button id="startBtn">밤을 시작한다</button>
+  </div>
+</div>
+
+<script>
+"use strict";
+const cv=document.getElementById("cv"), ctx=cv.getContext("2d");
+const W=cv.width, H=cv.height;
+const INK="#45351f", PAPER="#f4ddc0", FILL="#faf0dd", ROADC="#eed3ad", SIDEC="#f6e6c8";
+const DX=16, DY=-11;                       // 입체 깊이 벡터(오른쪽 위)
+const rnd=n=>Math.floor(Math.random()*n), pick=a=>a[rnd(a.length)];
+
+// ===== 도로 좌표계 =====
+const ROAD_T=356, ROAD_B=548, MEDIAN_T=444, MEDIAN_B=462;
+const LANES=[
+  {y:367,dir:-1},{y:389,dir:-1},{y:411,dir:-1},{y:433,dir:-1},
+  {y:473,dir:1},{y:495,dir:1},{y:517,dir:1},{y:539,dir:1},
+];
+const XW1=430, XW2=820;                    // 횡단보도
+const VX1=868, VX2=944;                    // 세로 도로(대로 남쪽에서만)
+const JY=ROAD_B+10;                        // 세로도로 시작(T자 교차)
+const SIDE_T=338, SIDE_B=568;              // 인도
+const BAR_H=58;
+const PARK={x:960,y:596,w:262,h:186};      // 여의도공원
+const GOAL=5;
+const ACCS=["hat","glasses","bag","umbrella"];
+const ACC_KO={hat:"모자",glasses:"안경",bag:"서류가방",umbrella:"우산"};
+
+let S=null;
+function newGame(){
+  S={ t:0, count:0, over:false, hover:null, stamp:null, lastTick:performance.now(),
+      cars:[], bikes:[], peds:[], police:[], mp:null };
+  for(const [li,L] of LANES.entries()){
+    const n=3+rnd(2);
+    for(let i=0;i<n;i++)
+      S.cars.push({ lane:li, x:rnd(W), v:0, max:40+Math.random()*30, len:34+rnd(12), type:pick(["sedan","sedan","taxi","bus"]) });
+  }
+  for(let i=0;i<3;i++){
+    S.cars.push({ vert:true, lane:"S", x:VX1+19, y:JY+30+rnd(150), v:0, max:42, len:36, dir:1, type:"sedan" });
+    S.cars.push({ vert:true, lane:"N", x:VX2-19, y:JY+60+rnd(150), v:0, max:42, len:36, dir:-1, type:"sedan" });
+  }
+  for(let i=0;i<5;i++) S.bikes.push({ lane:pick([1,2,5,6]), x:rnd(W), v:0, max:85+Math.random()*25 });
+  for(let i=0;i<30;i++) S.peds.push(newPed("walk"));
+  for(let i=0;i<9;i++) S.peds.push(newPed("park"));
+  for(let r=0;r<3;r++) for(let c=0;c<6;c++) S.police.push({ x:398+c*16, y:284+r*13, i:r*6+c });
+  pickNewMP();
+}
+function newPed(kind){
+  if(kind==="park"){
+    return { x:PARK.x+20+rnd(PARK.w-40), y:PARK.y+24+rnd(PARK.h-40), mode:"park",
+      tx:0, ty:0, wp:0, sp:12+Math.random()*8, dir:1, acc:[], phase:Math.random()*7, isMP:false };
+  }
+  const side=Math.random()<0.5?"T":"B";
+  return { x:rnd(W), y:(side==="T"?SIDE_T:SIDE_B)+rnd(8)-4, side,
+    dir:Math.random()<0.5?1:-1, sp:16+Math.random()*14,
+    mode:"stroll", cw:0, decideT:2+Math.random()*6, acc:[], phase:Math.random()*7, isMP:false };
+}
+function accKey(a){ return a.slice().sort().join("+"); }
+function pickNewMP(){
+  if(S.mp) S.mp.isMP=false;
+  const mp=pick(S.peds.filter(p=>p.mode==="stroll"||p.mode==="park"));
+  const combos=[["hat","bag"],["glasses","umbrella"],["hat","glasses"],["bag","glasses"],["umbrella","hat"],["bag","umbrella"]];
+  const combo=pick(combos);
+  for(const p of S.peds){ p.acc=[]; if(Math.random()<0.6) p.acc.push(pick(ACCS)); if(Math.random()<0.18){ const b=pick(ACCS); if(!p.acc.includes(b)) p.acc.push(b);} }
+  mp.acc=combo.slice(); mp.isMP=true;
+  for(const p of S.peds){ if(p!==mp && accKey(p.acc)===accKey(mp.acc)) p.acc=p.acc.slice(0,1); }
+  S.mp=mp;
+}
+function ewGreen(){ return (S.t%16)<9.5; }
+function pedGreen(){ return !ewGreen(); }
+
+// ===== update =====
+function stopXFor(car){
+  const L=LANES[car.lane], d=L.dir;
+  let best=null;
+  const consider=x=>{ if(x===null)return; if((x-car.x)*d>0 && (best===null||(x-car.x)*d<(best-car.x)*d)) best=x; };
+  if(!ewGreen()){
+    for(const sx of [XW1,XW2]){ const stop= d===1? sx-46 : sx+46; if((stop-car.x)*d>2) consider(stop); }
+  }
+  for(const o of S.cars){
+    if(o===car||o.vert||o.lane!==car.lane) continue;
+    const gap=(o.x-car.x)*d;
+    if(gap>0) consider(o.x - d*(o.len/2+car.len/2+10));
+  }
+  return best;
+}
+function update(dt){
+  if(S.over) return;
+  S.t+=dt;
+  for(const c of S.cars){
+    if(c.vert){ // 세로 도로: 대로 남쪽 구간만 왕복(경내 관통 금지)
+      let stop=null;
+      for(const o of S.cars){ if(!o.vert||o===c||o.lane!==c.lane) continue;
+        const gap=(o.y-c.y)*c.dir; if(gap>0&&gap<o.len+22) stop=c.y+c.dir*(gap-o.len-16); }
+      const dv= stop===null?null:(stop-c.y)*c.dir;
+      const tv= dv!==null && dv<c.v/2.2+10 ? 0 : c.max;
+      c.v+=(tv-c.v)*Math.min(1,dt*3); c.y+=c.v*c.dir*dt;
+      if(c.dir===1 && c.y>H-BAR_H-20) c.y=JY+18;
+      if(c.dir===-1 && c.y<JY+16) c.y=H-BAR_H-20;
+      continue;
+    }
+    const L=LANES[c.lane], stop=stopXFor(c);
+    const distBefore= stop===null?null:(stop-c.x)*L.dir;
+    const tv= distBefore!==null && distBefore<c.v/2.2+10 ? 0 : c.max;
+    c.v+=(tv-c.v)*Math.min(1,dt*3);
+    c.x+=c.v*L.dir*dt;
+    if(distBefore!==null && distBefore>0 && (stop-c.x)*L.dir<=0){ c.x=stop; c.v=0; }
+    if(c.x>W+60)c.x=-60; if(c.x<-60)c.x=W+60;
+  }
+  for(const b of S.bikes){
+    const L=LANES[b.lane];
+    let stop=null;
+    if(!ewGreen()){
+      for(const sx of [XW1,XW2]){ const s=L.dir===1?sx-40:sx+40; if((s-b.x)*L.dir>2 && (stop===null||(s-b.x)*L.dir<(stop-b.x)*L.dir)) stop=s; }
+    }
+    const distB= stop===null?null:(stop-b.x)*L.dir;
+    const tv= distB!==null && distB<b.v/3+10 ? 0 : b.max;
+    b.v+=(tv-b.v)*Math.min(1,dt*4);
+    b.x+=b.v*L.dir*dt;
+    if(distB!==null && distB>0 && (stop-b.x)*L.dir<=0){ b.x=stop; b.v=0; }
+    if(b.x>W+40)b.x=-40; if(b.x<-40)b.x=W+40;
+  }
+  for(const p of S.peds){
+    p.phase+=dt*6;
+    if(p.mode==="park"){
+      if(!p.wp || Math.hypot(p.tx-p.x,p.ty-p.y)<4){
+        p.tx=PARK.x+20+rnd(PARK.w-40); p.ty=PARK.y+24+rnd(PARK.h-40); p.wp=1;
+      }
+      const dx=p.tx-p.x, dy=p.ty-p.y, dd=Math.hypot(dx,dy)||1;
+      p.x+=p.sp*dx/dd*dt; p.y+=p.sp*dy/dd*dt;
+      continue;
+    }
+    if(p.mode==="stroll"){
+      p.x+=p.sp*p.dir*dt;
+      if(p.x<10){p.x=10;p.dir=1;} if(p.x>W-10){p.x=W-10;p.dir=-1;}
+      p.decideT-=dt;
+      if(p.decideT<=0){ p.decideT=4+Math.random()*8;
+        if(Math.random()<0.35){ p.mode="toCross"; p.cw=Math.abs(p.x-XW1)<Math.abs(p.x-XW2)?XW1:XW2; } }
+    } else if(p.mode==="toCross"){
+      const d=Math.sign(p.cw-p.x)||1;
+      p.x+=p.sp*d*dt;
+      if(Math.abs(p.x-p.cw)<3){ if(pedGreen()) p.mode="crossing"; else p.phase=0; }
+    } else if(p.mode==="crossing"){
+      const ty=p.side==="T"?SIDE_B:SIDE_T;
+      const d=Math.sign(ty-p.y)||1;
+      p.y+=26*d*dt;
+      if(Math.abs(p.y-ty)<3){ p.y=ty; p.side=p.side==="T"?"B":"T"; p.mode="stroll"; p.dir=Math.random()<0.5?1:-1; }
+    }
+  }
+  if(S.stamp){ S.stamp.t-=dt; if(S.stamp.t<=0)S.stamp=null; }
+}
+
+// ===== 선화 도구 =====
+function ink(w=1.6){ ctx.strokeStyle=INK; ctx.lineWidth=w; }
+function line(a,b,c,d){ ctx.beginPath(); ctx.moveTo(a,b); ctx.lineTo(c,d); ctx.stroke(); }
+function poly(pts,fill=FILL){ ctx.beginPath(); ctx.moveTo(pts[0][0],pts[0][1]);
+  for(let i=1;i<pts.length;i++) ctx.lineTo(pts[i][0],pts[i][1]);
+  ctx.closePath(); if(fill){ctx.fillStyle=fill;ctx.fill();} ctx.stroke(); }
+
+// 입체 상자: 정면(x,y,w,h) + 윗면 + 옆면 (깊이 dp)
+function prism(x,y,w,h,dp=1,fill=FILL){
+  ink(1.5);
+  const dx=DX*dp, dy=DY*dp;
+  poly([[x+w,y],[x+w+dx,y+dy],[x+w+dx,y+h+dy],[x+w,y+h]], "#f0dcbb");        // 옆면
+  poly([[x,y],[x+w,y],[x+w+dx,y+dy],[x+dx,y+dy]], "#fbf3e4");                 // 윗면
+  poly([[x,y],[x+w,y],[x+w,y+h],[x,y+h]], fill);                              // 정면
+  ink(0.8); for(let i=0;i<3;i++) line(x+w+3+i*4, y+h-4, x+w+dx-2+ -0+i*4? x+w+3+i*4+dx*0.6 : x+w+3, y+h-10); // 옆면 약식 해칭
+  ink(1.5);
+}
+function windows(x,y,w,h,cols,rows){
+  ink(1);
+  const gw=w/cols, gh=h/rows;
+  for(let i=0;i<cols;i++) for(let j=0;j<rows;j++)
+    ctx.strokeRect(x+gw*i+gw*0.22, y+gh*j+gh*0.22, gw*0.56, gh*0.5);
+  ink(1.5);
+}
+function signText(t,x,y,size=11){ ctx.fillStyle=INK; ctx.font=`700 ${size}px sans-serif`; ctx.textAlign="center"; ctx.fillText(t,x,y); }
+function tree(x,y,s=1){
+  ink(1.3); line(x,y,x,y-9*s);
+  ctx.beginPath();
+  ctx.arc(x-4.5*s,y-12*s,4.5*s,0,7); ctx.arc(x+4.5*s,y-12*s,4.5*s,0,7); ctx.arc(x,y-17*s,5.5*s,0,7);
+  ctx.fillStyle=FILL; ctx.fill(); ctx.stroke();
+  ink(0.9); ctx.beginPath(); ctx.ellipse(x,y+2,7*s,2.2*s,0,0,7); ctx.stroke(); ink(1.5);
+}
+function drawPerson(x,y,p,scale=1,forceStand=false){
+  const s=scale, walk=(!forceStand)?Math.sin(p.phase||0):0;
+  ink(1.4*s);
+  line(x,y,x-3*s*walk,y+7*s); line(x,y,x+3*s*walk,y+7*s);
+  ctx.fillStyle=FILL;
+  ctx.beginPath(); ctx.ellipse(x,y-5*s,4.2*s,6*s,0,0,7); ctx.fill(); ctx.stroke();
+  ctx.beginPath(); ctx.arc(x,y-14*s,3.6*s,0,7); ctx.fill(); ctx.stroke();
+  const acc=p.acc||[];
+  if(acc.includes("hat")){ ink(1.6*s); line(x-5*s,y-17*s,x+5*s,y-17*s); ctx.fillStyle=FILL; ctx.fillRect(x-3*s,y-21*s,6*s,4*s); ctx.strokeRect(x-3*s,y-21*s,6*s,4*s); }
+  if(acc.includes("glasses")){ ink(1.2*s); ctx.beginPath(); ctx.arc(x-1.8*s,y-14*s,1.5*s,0,7); ctx.arc(x+1.8*s,y-14*s,1.5*s,0,7); ctx.stroke(); }
+  if(acc.includes("bag")){ ctx.fillStyle=FILL; ctx.fillRect(x+4*s,y-4*s,5*s,4*s); ink(1.3*s); ctx.strokeRect(x+4*s,y-4*s,5*s,4*s); }
+  if(acc.includes("umbrella")){ ink(1.4*s); line(x-6*s,y-2*s,x-6*s,y-22*s); ctx.beginPath(); ctx.arc(x-6*s,y-22*s,5*s,Math.PI,0); ctx.stroke(); }
+}
+function drawPolice(q){
+  const sway=Math.sin(S.t*1.5+q.i)*0.7, x=q.x+sway, y=q.y;
+  ink(1.3);
+  ctx.fillStyle=FILL;
+  ctx.beginPath(); ctx.arc(x,y-10,3.4,0,7); ctx.fill(); ctx.stroke();
+  ctx.beginPath(); ctx.arc(x,y-11,3.9,Math.PI,0); ctx.stroke();
+  poly([[x-4.5,y-6],[x+4.5,y-6],[x+6,y-8],[x-3,y-8]], "#fbf3e4");    // 방패 윗면
+  poly([[x-4.5,y-6],[x+4.5,y-6],[x+4.5,y+3],[x-4.5,y+3]]);           // 방패 정면
+  line(x-4.5,y-1,x+4.5,y-1);
+}
+function drawCar(c){
+  ctx.save();
+  if(c.vert){ ctx.translate(c.x,c.y); ctx.rotate(Math.PI/2*(c.dir===1?1:-1)); }
+  else { ctx.translate(c.x,LANES[c.lane].y); if(LANES[c.lane].dir===-1) ctx.scale(-1,1); }
+  const L=c.len;
+  ink(1.5);
+  poly([[-L/2,-8],[L/2,-8],[L/2+7,-13],[-L/2+7,-13]], "#fbf3e4");             // 차체 윗면 힌트
+  ctx.fillStyle= c.type==="taxi" ? "#f3e2a8" : FILL;
+  ctx.beginPath(); ctx.roundRect(-L/2,-8,L,15,4); ctx.fill(); ctx.stroke();
+  ctx.fillStyle=FILL; ctx.fillRect(-L/2+7,-15,L-18,8); ctx.strokeRect(-L/2+7,-15,L-18,8);
+  line(-L/2+13,-15,-L/2+13,-7);
+  ctx.beginPath(); ctx.arc(-L/2+8,8,3.4,0,7); ctx.arc(L/2-8,8,3.4,0,7); ctx.fillStyle=INK; ctx.fill();
+  if(c.type==="bus"){ ink(1.1); for(let i=0;i<4;i++) line(-L/2+6+i*9,-14,-L/2+6+i*9,-8); ink(1.5); }
+  ctx.restore();
+}
+function drawBike(b){
+  ctx.save(); ctx.translate(b.x,LANES[b.lane].y+4);
+  if(LANES[b.lane].dir===-1) ctx.scale(-1,1);
+  ink(1.4);
+  ctx.beginPath(); ctx.arc(-6,4,4,0,7); ctx.arc(7,4,4,0,7); ctx.stroke();
+  line(-6,4,0,-2); line(0,-2,7,4); line(7,4,9,-4);
+  ctx.beginPath(); ctx.arc(1,-8,2.6,0,7); ctx.fillStyle=FILL; ctx.fill(); ctx.stroke();
+  ctx.restore();
+}
+function drawTrafficLight(x,y){
+  ink(2); line(x,y,x,y-38);
+  prism(x-7,y-58,14,20,0.6);
+  const g=ewGreen();
+  ctx.beginPath(); ctx.arc(x,y-52,3.6,0,7); ctx.fillStyle= g?PAPER:INK; ctx.fill(); ink(1.3); ctx.stroke();
+  ctx.beginPath(); ctx.arc(x,y-43,3.6,0,7); ctx.fillStyle= g?INK:PAPER; ctx.fill(); ctx.stroke();
+  ink(1.5);
+}
+
+// ===== 배경 =====
+function drawBackground(){
+  // 한강
+  ink(1.2);
+  for(let i=0;i<3;i++){ ctx.beginPath();
+    for(let x=0;x<=W;x+=26) ctx[x?"lineTo":"moveTo"](x, 16+i*9+Math.sin(x/40+i)*3);
+    ctx.stroke(); }
+  // 서강대교(우상단 사선 진입)
+  ink(1.6);
+  poly([[W-150,4],[W-96,4],[W-40,44],[W-94,44]], "#f0dcbb");
+  ink(1); for(let i=0;i<5;i++) line(W-138+i*12, 6, W-84+i*12, 42);
+  signText("서강대교", W-95, 58, 11);
+  signText("한강", 40, 20, 11);
+
+  // ===== 국회 경내 =====
+  // 잔디밭 테두리
+  ink(1.2); ctx.strokeRect(70,64,760,236);
+  ink(0.9);
+  for(let i=0;i<46;i++){ const gx=84+rnd(730), gy=76+rnd(200);
+    if(gx>300&&gx<620&&gy>96&&gy<250) continue; line(gx,gy,gx+4,gy-4); }
+  // 본관: 기단 + 주랑 + 돔 (입체)
+  prism(320,170,280,80,2.2);
+  ink(1.4); for(let i=0;i<9;i++) line(334+i*32,170,334+i*32,250);        // 주랑
+  // 돔(윗면 타원 기단 + 반구)
+  ink(1.6);
+  ctx.beginPath(); ctx.ellipse(478,162,84,17,0,0,7); ctx.fillStyle="#fbf3e4"; ctx.fill(); ctx.stroke();
+  ctx.beginPath(); ctx.arc(478,160,62,Math.PI,0); ctx.fillStyle=FILL; ctx.fill(); ctx.stroke();
+  ctx.beginPath(); ctx.arc(478,98,6,0,7); ctx.stroke();
+  // 정면 계단
+  ink(1.1); for(let i=0;i<4;i++) line(400-i*6,250+i*4,556+i*6,250+i*4);
+  signText("국회의사당", 478, 236, 13);
+  // 부속동(입체)
+  prism(140,196,110,54,1.6); windows(140,196,110,54,5,2);
+  prism(650,196,100,54,1.6); windows(650,196,100,54,4,2);
+  // 깃대 2
+  ink(1.4); line(300,250,300,180); poly([[300,180],[318,184],[300,190]],"#fbf3e4");
+  line(656,250,656,180); poly([[656,180],[674,184],[656,190]],"#fbf3e4");
+  tree(110,290,1.2); tree(240,292,1); tree(620,292,1.1); tree(770,288,1.3);
+
+  // 담장(낮은 벽 입체) + 정문
+  for(const seg of [[80,392],[512,830]]){
+    prism(seg[0],302,seg[1]-seg[0],8,0.55,"#f6ecd8");
+    ink(0.9); for(let x=seg[0]+8;x<seg[1]-4;x+=14) line(x,302,x,296);
+  }
+  signText("정문", 452, 268, 11);
+
+  // ===== 의사당대로 =====
+  ctx.fillStyle=ROADC; ctx.fillRect(0,ROAD_T,W,ROAD_B-ROAD_T+8);
+  ink(2); line(0,ROAD_T,W,ROAD_T); line(0,ROAD_B+8,W,ROAD_B+8);
+  ctx.fillStyle=FILL; ctx.fillRect(0,MEDIAN_T,W,MEDIAN_B-MEDIAN_T);
+  ink(1.3); line(0,MEDIAN_T,W,MEDIAN_T); line(0,MEDIAN_B,W,MEDIAN_B);
+  for(let x=40;x<W;x+=110) tree(x,MEDIAN_B-3,0.75);
+  ink(1); ctx.setLineDash([10,12]);
+  for(const yy of [378,400,422, 484,506,528]) line(0,yy,W,yy);
+  ctx.setLineDash([]);
+  for(const cx of [XW1,XW2]){
+    ctx.fillStyle=FILL;
+    for(let y=ROAD_T+4;y<ROAD_B+4;y+=16){ ctx.fillRect(cx-24,y,48,9); ink(0.9); ctx.strokeRect(cx-24,y,48,9); }
+  }
+  ink(1.5);
+  signText("의사당대로 ▶", 56, ROAD_T-8, 11);
+
+  // 세로 도로(남쪽 T자)
+  ctx.fillStyle=ROADC; ctx.fillRect(VX1-16,ROAD_B+8,VX2-VX1+32,H-BAR_H-(ROAD_B+8));
+  ink(1.6); line(VX1-16,ROAD_B+8,VX1-16,H-BAR_H); line(VX2+16,ROAD_B+8,VX2+16,H-BAR_H);
+  ctx.setLineDash([10,12]); ink(1); line((VX1+VX2)/2,ROAD_B+8,(VX1+VX2)/2,H-BAR_H); ctx.setLineDash([]);
+
+  // ===== 남쪽 상가 스트립(입체 상점 7) =====
+  const shops=[["카페",78],["편의점",92],["국밥",70],["약국",70],["치킨",76],["부동산",92],["서점",70]];
+  let sx=60;
+  for(const [name,w] of shops){
+    prism(sx,596,w,64,1.2);
+    windows(sx,614,w,40,Math.max(2,Math.floor(w/26)),1);
+    ink(1.2); ctx.strokeRect(sx+6,600,w-12,12);
+    signText(name, sx+w/2, 610, 10.5);
+    sx+=w+10;
+  }
+  // 뒷줄 큰 건물들(입체 타워)
+  prism(80,700,170,72,1.8); windows(80,700,170,72,6,3); signText("방송국", 165, 742, 12);
+  ink(1.4); line(96,700,96,660); line(96,660,110,672);                    // 안테나
+  prism(300,688,120,84,1.8); windows(300,688,120,84,4,4); signText("증권", 360, 736, 12);
+  prism(455,700,130,72,1.8); windows(455,700,130,72,5,3); signText("은행", 520, 740, 12);
+  prism(620,692,110,80,1.8); windows(620,692,110,80,4,4); signText("오피스", 675, 736, 12);
+  // 방송 중계차(인도)
+  prism(770,606,74,26,0.9); ink(1.2); ctx.beginPath(); ctx.arc(800,596,8,0,7); ctx.stroke();
+  line(800,596,808,588);
+  ctx.beginPath(); ctx.arc(786,636,4,0,7); ctx.arc(830,636,4,0,7); ctx.fillStyle=INK; ctx.fill();
+  signText("중계차", 807, 654, 10);
+
+  // ===== 여의도공원(정돈) =====
+  ink(1.6); ctx.strokeRect(PARK.x,PARK.y,PARK.w,PARK.h);
+  ink(1); ctx.strokeRect(PARK.x+6,PARK.y+6,PARK.w-12,PARK.h-12);          // 산책로 테두리
+  // 십자 산책로
+  line(PARK.x+PARK.w/2,PARK.y+6,PARK.x+PARK.w/2,PARK.y+PARK.h-6);
+  line(PARK.x+6,PARK.y+PARK.h/2,PARK.x+PARK.w-6,PARK.y+PARK.h/2);
+  // 연못
+  ink(1.3);
+  ctx.beginPath(); ctx.ellipse(PARK.x+70,PARK.y+130,34,20,0,0,7); ctx.fillStyle="#f2e2c4"; ctx.fill(); ctx.stroke();
+  ink(0.9);
+  ctx.beginPath(); ctx.ellipse(PARK.x+70,PARK.y+130,20,10,0,0,7); ctx.stroke();
+  // 나무 정렬(테두리)
+  for(let i=0;i<6;i++){ tree(PARK.x+24+i*44, PARK.y+26, 0.95); tree(PARK.x+24+i*44, PARK.y+PARK.h-10, 0.95); }
+  for(let i=0;i<2;i++){ tree(PARK.x+14, PARK.y+70+i*60, 0.9); tree(PARK.x+PARK.w-14, PARK.y+70+i*60, 0.9); }
+  tree(PARK.x+180,PARK.y+120,1.25); tree(PARK.x+205,PARK.y+95,1);
+  // 벤치
+  for(const [bx,by] of [[PARK.x+120,PARK.y+60],[PARK.x+160,PARK.y+150]]){
+    prism(bx,by,26,5,0.5); ink(1); line(bx+3,by+5,bx+3,by+11); line(bx+23,by+5,bx+23,by+11);
+  }
+  signText("여의도공원", PARK.x+PARK.w/2, PARK.y-8, 12);
+
+  // 신호등
+  drawTrafficLight(XW1-34, ROAD_T-2);
+  drawTrafficLight(XW2-34, ROAD_T-2);
+
+  // 전경 버스(차벽, 입체) — 정문 좌우 인도
+  for(const bx of [292,528]){
+    prism(bx,306,92,26,1);
+    ink(1.1); for(let i=0;i<5;i++) ctx.strokeRect(bx+8+i*16,310,12,9);
+    ctx.beginPath(); ctx.arc(bx+20,336,4,0,7); ctx.arc(bx+72,336,4,0,7); ctx.fillStyle=INK; ctx.fill();
+  }
+}
+
+// ===== HUD =====
+function drawHUD(){
+  const y=H-BAR_H;
+  ctx.fillStyle="#efd7b6"; ctx.fillRect(0,y,W,BAR_H);
+  ink(1.6); line(0,y,W,y);
+  const m=S.mp;
+  drawPerson(46,y+40,{acc:m.acc,phase:0},2.1,true);
+  ink(1.4); ctx.strokeRect(16,y+8,60,44);
+  ctx.fillStyle=INK; ctx.font="700 15px sans-serif"; ctx.textAlign="left";
+  ctx.fillText(`찾는 분: ${m.acc.map(a=>ACC_KO[a]).join(" + ")} 차림의 의원`, 92, y+26);
+  ctx.font="12px sans-serif";
+  ctx.fillText("인파 속에서 이 차림의 사람을 클릭 (마우스 올리면 확대)", 92, y+44);
+  ctx.font="800 20px sans-serif"; ctx.textAlign="right";
+  ctx.fillText(`${S.count} / ${GOAL}  ${"✓".repeat(S.count)}`, W-20, y+36);
+}
+function drawHoverCard(){
+  const p=S.hover; if(!p) return;
+  ctx.fillStyle="#f8e8cf"; ink(1.6);
+  ctx.fillRect(14,14,208,104); ctx.strokeRect(14,14,208,104);
+  drawPerson(56,86,{acc:p.acc,phase:0},2.6,true);
+  ctx.fillStyle=INK; ctx.textAlign="left"; ctx.font="700 14px sans-serif";
+  ctx.fillText(p.acc.length?p.acc.map(a=>ACC_KO[a]).join(" + "):"빈손", 104, 56);
+  ctx.font="12px sans-serif"; ctx.fillText("행인", 104, 76);
+}
+
+// ===== draw =====
+function draw(){
+  ctx.clearRect(0,0,W,H);
+  drawBackground();
+  for(const c of S.cars) drawCar(c);
+  for(const b of S.bikes) drawBike(b);
+  for(const q of S.police) drawPolice(q);
+  for(const p of S.peds){
+    drawPerson(p.x,p.y,p,1,(p.mode==="toCross"&&Math.abs(p.x-p.cw)<3&&!pedGreen()));
+    if(p===S.hover){ ink(1.4); ctx.beginPath(); ctx.arc(p.x,p.y-6,14,0,7); ctx.stroke(); }
+  }
+  if(S.stamp){
+    ctx.fillStyle=INK; ctx.font="800 42px sans-serif"; ctx.textAlign="center";
+    ctx.fillText("✓", S.stamp.x, S.stamp.y);
+    ctx.font="700 14px sans-serif"; ctx.fillText("의원 확인!", S.stamp.x, S.stamp.y+20);
+  }
+  drawHUD();
+  drawHoverCard();
+}
+
+// ===== 입력 =====
+function pedAt(mx,my){
+  let best=null,bd=17;
+  for(const p of S.peds){
+    const d=Math.hypot(mx-p.x,my-(p.y-6));
+    if(d<bd){bd=d;best=p;}
+  }
+  return best;
+}
+cv.addEventListener("mousemove",e=>{
+  if(!S) return;
+  const r=cv.getBoundingClientRect();
+  S.hover=pedAt(e.clientX-r.left,e.clientY-r.top);
+});
+cv.addEventListener("click",e=>{
+  if(!S||S.over) return;
+  const r=cv.getBoundingClientRect();
+  const p=pedAt(e.clientX-r.left,e.clientY-r.top);
+  if(!p) return;
+  if(p.isMP){
+    S.count++; S.stamp={x:p.x,y:p.y-30,t:1.2};
+    if(S.count>=GOAL){ S.over=true; win(); return; }
+    pickNewMP();
+  } else p.phase=0;
+});
+function win(){
+  const card=document.getElementById("card");
+  card.innerHTML=`<h1>5명 확인 완료</h1>
+    <p style="text-align:center">인파 속에서 의원 다섯을 찾아냈다.<br>다음 버전: 이들을 전경 저지선 너머 정문 안으로.</p>
+    <button onclick="location.reload()">다시</button>`;
+  document.getElementById("overlay").classList.remove("hidden");
+}
+
+// ===== 루프 =====
+function loop(now){
+  const dt=Math.min(0.05,(now-S.lastTick)/1000); S.lastTick=now;
+  update(dt); draw();
+  requestAnimationFrame(loop);
+}
+document.getElementById("startBtn").onclick=()=>{
+  document.getElementById("overlay").classList.add("hidden");
+  newGame(); S.lastTick=performance.now(); requestAnimationFrame(loop);
+};
+</script>
+</body>
+</html>
